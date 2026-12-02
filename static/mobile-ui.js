@@ -125,12 +125,13 @@ export function setupPhone({startCamera,search,changeZoom,rechoose}) {
   const setAttribute=(name,value)=>{if(dial.getAttribute(name)!==String(value))dial.setAttribute(name,value);};
   // Starting preview does not start frame uploads until a reference is selected.
   if (nativeAndroid) queueMicrotask(startCamera);
-  return {setPhase,closeSheets,sync({source,stage,zoom,min,max,reference,poseRound,poseDone}){
+  return {setPhase,closeSheets,sync({source,stage,zoom,min,max,reference,poseRound,poseDone,distanceSkipReason}){
     el('phone-start').hidden=!!source;
     el('zoom-dial').disabled=!source;
     setText('dial-value',Number(zoom.toFixed(1))+'×');
     setAttribute('aria-valuenow',zoom.toFixed(2));setAttribute('aria-valuemin',min);setAttribute('aria-valuemax',max);
     const phases={background:'01 / 对准背景',distance:'02 / 摄影距离',recenter:'04 / 复核中心',framing:reference?.workflow==='composition'?'03 / 调整倍率':'02 / 匹配景别',position:reference?.workflow==='composition'?'05 / 人物位置':'03 / 人物站位',pose:reference?.workflow==='composition'?'06 / 微调姿势':'04 / 调整姿势',ready:'准备拍摄'};
+    if (stage==='framing' && distanceSkipReason) phases.framing='03 / 整体背景调倍率 · 已跳过摄影距离';
     setText('phone-stage',poseDone?'准备拍摄':reference?(phases[stage]||'准备参考照'):'寻找灵感');
     el('pose-count').hidden=stage!=='pose';
     const counter=`姿势建议 ${poseRound || 1}/5`;

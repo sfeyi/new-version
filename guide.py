@@ -6,7 +6,7 @@ import numpy as np
 
 from background import Background, CENTER_RELEASE, CENTER_TOLERANCE, SCALE_RELEASE, SCALE_TOLERANCE
 from background_shapes import background_outline
-from building import reference_building_async
+from building import far_region, reference_scene_async
 from inference import Prepared, synchronous
 from outline import reference_outline_async
 from people import EDGES, center, choose
@@ -65,15 +65,23 @@ class Guide(Prepared):
             _, self.turns, boxes, self.target = max(candidates, key=lambda item: item[0])
         self.reference_box = self.target.reference.box if self.target else choose(boxes, tap=tap)
         self.background = await Background.create(frame, boxes, models.foreground_async)
-        building = await reference_building_async(frame, boxes, scene_hint)
+        building, labels = await reference_scene_async(frame, boxes, scene_hint)
         self.background.set_subject(building)
+        self.reference_subject = self.background.subject
         far_bounds = None
+        far_source = None
         if composition:
             if far_point is not None:
                 x, y = far_point
                 far_bounds = [max(0, x-.18), max(0, y-.18), min(1, x+.18), min(1, y+.18)]
+                far_source = "manual"
             elif building and building.get("kind") == "tower" and self.background.subject is not None:
                 far_bounds = building["bounds"]
+                far_source = "tower"
+            else:
+                far_bounds = far_region(labels, self.background.reference[0], boxes)
+                if far_bounds is not None:
+                    far_source = "background"
             if far_bounds is not None:
                 self.background.far_bounds = np.asarray(far_bounds, dtype=float)
         points = self.target.points if self.target else []
@@ -81,6 +89,7 @@ class Guide(Prepared):
                           "centerTolerance": .12 if composition else CENTER_TOLERANCE,
                           "workflow": "composition" if composition else "legacy",
                           "farBounds": far_bounds,
+                          "farSource": far_source,
                           "aimPoint": [.5, .5],
                           "landmarks": self.background.landmarks.tolist(),
                           "buildingOutline": building,
@@ -94,7 +103,8 @@ class Guide(Prepared):
                           "edges": EDGES, "viewpoint": scene_hint, "canMatchBackground": self.background.usable}
         self.lock = Lock()
         self.stage = 0
-        self.skipped = frozenset()
+        self.manual_skips = frozenset()
+        self.reset_distance_fallback()
         # 粗对准只做一次，变焦后由 recenter 使用新画面复核。
         self.completed = set()
         self.since = None
@@ -108,6 +118,19 @@ class Guide(Prepared):
         self.pinned = False
 
     __init__ = synchronous(prepare)
+
+    def reset_distance_fallback(self):
+        self.distance_skip = None
+        if self.composition and self.reference["farBounds"] is None:
+            self.distance_skip = "参考照缺少可靠远景"
+        elif self.composition and self.target is None:
+            self.distance_skip = "参考人物无法测量"
+        self.far_missing_since = None
+        self.far_misses = 0
+
+    @property
+    def skipped(self):
+        return self.manual_skips | {"distance"} if self.distance_skip else self.manual_skips
 
     def next_required(self, start):
         return next((i for i in range(start, len(self.steps))
@@ -144,8 +167,6 @@ class Guide(Prepared):
     def distance_hint(self, distance, now):
         if self.target is None:
             return "search", "请点选清晰的参考主角，或跳过距离"
-        if self.reference["farBounds"] is None:
-            return "search", "请在参考照标记远景，或跳过距离"
         if distance is None:
             self.direction = None
             return "search", "请让主角和已选远景清楚入镜，或跳过距离"
@@ -174,6 +195,7 @@ class Guide(Prepared):
             self.source_id = source_id
             self.completed.clear()
             self.direction = None
+            self.reset_distance_fallback()
             if hasattr(self.background, "reset_tracking"):
                 self.background.reset_tracking()
             self.stage, self.since, self.aim_sample = 0, None, None
@@ -182,14 +204,15 @@ class Guide(Prepared):
             requested = frozenset(skipped)
             if not requested.issubset(self.steps):
                 raise ValueError("可跳过的步骤与当前流程不符，请重新载入参考照。")
-            if self.skipped - requested:
+            if self.manual_skips - requested:
                 # 恢复的步骤必须从新画面重新确认。
                 self.stage, self.since, self.aim_sample = 0, None, None
                 if hasattr(self.background, "reset_tracking"):
                     self.background.reset_tracking()
-                self.completed.difference_update(self.skipped - requested)
+                self.completed.difference_update(self.manual_skips - requested)
+                self.reset_distance_fallback()
                 self.direction = None
-            self.skipped = requested
+            self.manual_skips = requested
         if self.last_time is not None and now - self.last_time > getattr(self, "max_sample_gap", 1.6):
             self.stage, self.since, self.aim_sample = 0, None, None
             if hasattr(self.background, "reset_tracking"):
@@ -234,8 +257,21 @@ class Guide(Prepared):
                     tolerance = CENTER_RELEASE if self.stage >= self.position_step else CENTER_TOLERANCE
             self.background.retry_far = (self.composition and "distance" not in self.skipped
                                          and self.stages[self.stage] in ("distance", "framing", "recenter"))
+            if self.composition:
+                self.background.subject = None if "distance" in self.skipped else self.reference_subject
             bg = await self.background.measure_async(frame, boxes, tolerance,
                                                      SCALE_RELEASE if self.stage > self.framing_step else SCALE_TOLERANCE)
+        if self.stages[self.stage] == "distance" and not (bg and bg.get("tracking") and bg.get("farScale")):
+            if self.far_missing_since is None:
+                self.far_missing_since = now
+            self.far_misses += 1
+            if self.far_misses >= 3 and now - self.far_missing_since >= 2.:
+                self.distance_skip = "当前画面持续无法匹配远景"
+                self.stage = self.next_required(self.stage + 1)
+                self.since = self.aim_sample = self.direction = None
+        else:
+            self.far_missing_since = None
+            self.far_misses = 0
         if self.composition and bg and "distance" not in self.skipped:
             # Use the same distant surface for the distance ratio and the zoom command.
             scale = bg.get("farScale")
@@ -260,7 +296,7 @@ class Guide(Prepared):
         framing = dict(bg, ok=bool(bg["tracking"] and bg["scaleOk"])) if bg else None
         distance = None
         if self.composition:
-            if self.target:
+            if self.target and "distance" not in self.skipped:
                 limit = DISTANCE_RELEASE if "distance" in self.completed else DISTANCE_TOLERANCE
                 distance = self.target.distance_check(person, bg, limit)
             if (self.stages[self.stage] in ("framing", "recenter") and
@@ -292,6 +328,7 @@ class Guide(Prepared):
         else:
             self.since = None
         result = {"seq": seq, "stage": self.stages[self.stage], "checks": checks,
+                  "distanceSkipReason": self.distance_skip,
                   "completed": [stage for stage in self.steps if stage in self.completed],
                   "skipped": [stage for stage in self.steps if stage in self.skipped], "hold": round(fraction, 2),
                   "ready": self.stage == len(self.steps), "boxes": [b[:4].tolist() for b in boxes],
@@ -320,6 +357,8 @@ class Guide(Prepared):
             return result | {"mode": "hold" if checks[self.stage] else "adjust", "message": msg}
         if self.stage == self.framing_step:
             name = building["name"] if building else "地标"
+            if self.composition and "distance" in self.skipped:
+                name = "整体背景"
             if not bg or not bg["tracking"]:
                 return result | {"mode": "search", "message": f"让{name}保持入镜，等待匹配恢复后继续核对景别"}
             if bg["control"] == "steady":

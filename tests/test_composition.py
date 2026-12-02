@@ -13,6 +13,54 @@ from posture import PoseTarget, measure_subject_center
 from test_guidance import portrait, shared_photos
 from test_anchor_tracking import scenery, move
 from background import Background
+from building import BUILDING, SKY, WALL, far_region
+
+
+def test_far_region_needs_distributed_background_texture_and_excludes_people():
+    labels = np.full((100, 100), SKY, np.uint8)
+    labels[12:48, 8:45] = BUILDING
+    points = np.array([(x,y) for x in np.linspace(.11,.42,9) for y in np.linspace(.15,.45,9)])
+    bounds = far_region(labels, points, [])
+    assert bounds is not None
+    assert far_region(labels, points, [np.array([.07,.11,.46,.49])]) is None
+    assert far_region(labels, np.repeat(points[:1], 40, axis=0), []) is None
+    assert far_region(np.full_like(labels, WALL), points, []) is None
+
+
+@pytest.mark.parametrize("usable_reference", [False, True])
+def test_auto_skip_switches_to_global_zoom_and_persists(monkeypatch, scenery, usable_reference):
+    person = portrait()
+    # Leave the textured upper left region clear of every subject.
+    person.box[:4] = [.50,.48,.78,.97]
+    labels = np.full((100,100), SKY, np.uint8)
+    if usable_reference:
+        labels[5:44, 3:48] = BUILDING
+    async def scene(*args):
+        return None, labels
+    class Models:
+        async def observe_async(self, *args, **kwargs):
+            return [person.box], person
+        async def foreground_async(self, frame):
+            return np.zeros(frame.shape[:2], np.float32)
+
+    monkeypatch.setattr("guide.reference_scene_async", scene)
+    guide = Guide(Models(), scenery, composition=True)
+    assert guide.reference["farSource"] == ("background" if usable_reference else None)
+    global_zoom = .75
+    async def geometry(*args):
+        return {"tracking": True, "centerOk": True, "scaleOk": global_zoom == 1.,
+                "zoom": global_zoom, "roll": 0., "current":[.5,.5], "control":"scale", "message":"匹配景别"}
+    monkeypatch.setattr(guide.background,"measure_async",geometry)
+    def step(i, source=1):
+        return guide.analyze(scenery, i, i*.6, source_id=source, skipped=[])
+    states = [step(i) for i in range(12)]
+    assert any(r["stage"] == "distance" for r in states) == usable_reference
+    last = states[-1]
+    assert last["skipped"] == ["distance"] and last["checks"][1] is None and last["distanceSkipReason"]
+    assert last["stage"] == "framing" and last["background"]["zoomFactor"] == pytest.approx(1/.75,abs=.001)
+    global_zoom = 1.
+    assert any(step(i)["ready"] for i in range(12,26))
+    assert ("distance" not in step(26,source=2)["skipped"]) == usable_reference
 
 
 def test_distance_is_zoom_invariant_and_pose_ignores_whole_body_translation():
@@ -102,9 +150,9 @@ def test_camera_distance_precedes_zoom_and_recenter(monkeypatch):
             return np.zeros(crop.shape[:2], np.float32)
 
     async def no_building(*args):
-        return None
+        return None, None
 
-    monkeypatch.setattr("guide.reference_building_async", no_building)
+    monkeypatch.setattr("guide.reference_scene_async", no_building)
     guide = Guide(Models(), frame, composition=True, far_point=[.25, .25])
     person = portrait()  # Independent live observation after reference preparation.
     state = {"far": .7, "center": .10}

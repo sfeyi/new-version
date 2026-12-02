@@ -38,12 +38,10 @@ def main():
             errors = []
             page.on("pageerror", lambda exc: errors.append(str(exc)))
             page.goto(f"http://127.0.0.1:{server.server_port}/")
-            page.locator("#ref-file").set_input_files(args.photo)
-            expect(page.locator("#mark-far")).to_be_visible(timeout=30000)
-            page.locator("#mark-far").click()
-            ref = page.locator("#ref-overlay").bounding_box()
-            with page.expect_response(lambda res: res.url.endswith("/api/session") and res.status == 201):
-                page.locator("#ref-overlay").click(position={"x": ref["width"]*.5, "y": ref["height"]*.35})
+            with page.expect_response(lambda res: res.url.endswith("/api/session") and res.status == 201) as opened:
+                page.locator("#ref-file").set_input_files(args.photo)
+            reference = opened.value.json()["reference"]
+            assert reference["farSource"] in ("tower", "background", None)
             expect(page.locator("body")).to_have_attribute("data-reference", "loaded")
             page.evaluate("""() => {
               window.stageTrace = [];
@@ -71,7 +69,11 @@ def main():
                 {"name":"wider.jpg", "mimeType":"image/jpeg", "buffer":data.getvalue()})
             expect(page.locator("#shutter")).to_be_enabled(timeout=60000)
             trace = page.evaluate("window.stageTrace")
-            assert trace == ["background","distance","framing","recenter","position","pose","ready"], trace
+            steps = ["background","distance","framing","recenter","position","pose","ready"]
+            if reference["farBounds"] is None:
+                steps.remove("distance")
+                expect(page.locator("#steps li").nth(1)).to_have_class("skipped")
+            assert trace == steps, trace
             assert page.evaluate("window.sawBothBoxes === true"), "Both subject overlays should be visible"
             zoom = float(page.locator("#zoom").input_value())
             assert 1.14 < zoom < 1.30, zoom

@@ -169,7 +169,7 @@ function renderZoom() {
 }
 
 function syncPhone() {
-  phone.sync({source,stage:shownStage,zoom:cameraZoom,min:lens.min,max:lens.max,reference,poseRound:poseBudget.round,poseDone:poseBudget.done});
+  phone.sync({source,stage:shownStage,zoom:cameraZoom,min:lens.min,max:lens.max,reference,poseRound:poseBudget.round,poseDone:poseBudget.done,distanceSkipReason:latest?.distanceSkipReason});
   if(phoneCamera && source && !reference) el('shutter').disabled=nativeCapturing;
   if(nativeCameraAvailable && source==='camera' && !nativeCamera.active)el('shutter').disabled=true;
 }
@@ -264,7 +264,8 @@ function showReferenceGuide() {
       : "白线是取景器中的参考动作。取景时可点按画面中的主角。");
   if (!shownStage || shownStage === "background") note = "白点锁在同一处景物上，白环固定在镜头中央。缓慢转动手机让两者接近；成功后只需继续下一步。";
   if (shownStage === "framing") note = "背景轮廓固定在参考构图上。轮廓显现后会平滑匹配倍率，也可以拖动滑杆手动调整。";
-  if (shownStage === "distance") note = "保持坐位或靠点。可点「标记远景」选择模特远后方清晰的建筑或固定景物。";
+  if (shownStage === "framing" && latest?.distanceSkipReason) note = latest.distanceSkipReason + "，已跳过摄影距离，用整体背景匹配倍率。";
+  if (shownStage === "distance") note = reference.farSource === "manual" ? "已使用你标记的远景来核对摄影距离。" : "系统已选取远景。可点「标记远景」改选人物远后方的固定景物。";
   if (shownStage === "recenter") note = "保持当前倍率，转动手机让参考中心回到白环。";
   if (shownStage === "position") note = reference?.workflow === "composition"
     ? "浅金色框是参考人物，青色框角是当前主角。两者位置大致接近即可。"
@@ -295,7 +296,7 @@ function display(result, pendingStage) {
   if (previousStage !== shownStage) showReferenceGuide();
   const index = stages.indexOf(shownStage);
   [...el("steps").children].forEach((li, i) => {
-    const bypassed = skipped.has(stages[i]);
+    const bypassed = skipped.has(stages[i]) || result?.skipped?.includes(stages[i]);
     li.className = bypassed ? "skipped" : i === index ? "active" : i < index ? "done" : "";
     li.setAttribute("aria-label", stageNames[stages[i]] + (bypassed ? "，已跳过" : ""));
     if (i === index) li.setAttribute("aria-current", "step");
@@ -307,7 +308,7 @@ function display(result, pendingStage) {
   const skipButton = el("skip-stage");
   skipButton.hidden = index < 0 || shownStage === "ready";
   if (!skipButton.hidden) skipButton.textContent = "跳过" + stageNames[shownStage];
-  el("restore-steps").hidden = !skipped.size || !reference;
+  el("restore-steps").hidden = (!skipped.size && !result?.distanceSkipReason) || !reference;
   el("restart-aim").hidden = !completed.has("background") || !reference || !source;
   const aiming = shownStage === "background" || shownStage === "recenter";
   const framing = shownStage === "framing";

@@ -10,6 +10,7 @@ from inference import infer, ort, synchronous
 # ADE20K 的类别编号。孤立的塔有时整体被分到普通建筑类。
 BUILDING, SKY, PERSON, HOUSE, SIGN, HIGH_RISE, TOWER, CLOCK = 1, 2, 12, 25, 43, 48, 84, 148
 WALL, WINDOW, RAILING, COLUMN, BRIDGE = 0, 8, 38, 42, 61
+TREE, MOUNTAIN = 4, 16
 
 
 @lru_cache(maxsize=1)
@@ -22,7 +23,7 @@ def scene_model():
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
-async def reference_building_async(image, people, scene_hint=""):
+async def reference_scene_async(image, people, scene_hint=""):
     small = cv2.resize(image, (512, 512), interpolation=cv2.INTER_AREA)
     rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32) / 255
     rgb = (rgb - np.float32([.485, .456, .406])) / np.float32([.229, .224, .225])
@@ -33,10 +34,50 @@ async def reference_building_async(image, people, scene_hint=""):
     name = next((word for word in ("钟楼", "灯塔", "圆塔") if word in scene_hint), "")
     # 即使有地点标注，仍需在照片中找到足够清晰、分布合理的建筑边界。
     tower = tower_outline(image, labels, logits.max(axis=0) - logits[TOWER], w / h, people, name)
-    return architectural_outline(image, labels, people, scene_hint, tower)
+    return architectural_outline(image, labels, people, scene_hint, tower), labels
+
+
+async def reference_building_async(image, people, scene_hint=""):
+    outline, _ = await reference_scene_async(image, people, scene_hint)
+    return outline
 
 
 reference_building = synchronous(reference_building_async)
+
+
+def far_region(labels, points, people):
+    """在参考照的中上部找建筑、山体或天际线附近树冠，排除人物及稀疏纹理。"""
+    if len(points) < 16:
+        return None
+    h, w = labels.shape
+    sky_near = cv2.dilate(np.uint8(labels == SKY), np.ones((max(3, h//5), max(3, w//5)), np.uint8))
+    plausible = np.isin(labels, [BUILDING, HOUSE, HIGH_RISE, TOWER, BRIDGE, MOUNTAIN]) | (
+        (labels == TREE) & (sky_near != 0))
+    if plausible.mean() > .85 and not sky_near.any():
+        return None  # A facade filling the view provides little evidence of depth.
+    px, py = np.clip((points * [w, h]).astype(int), 0, [w-1, h-1]).T
+    supported = points[plausible[py, px]]
+    best, best_score = None, 0
+    for y in (.04, .18, .32):
+        for x in (.04, .18, .32, .46, .60):
+            lo, hi = np.array([x, y]), np.array([x+.36, y+.30])
+            if any(np.all((box[:2]-.025 < hi) & (box[2:4]+.025 > lo)) for box in people):
+                continue
+            patch = plausible[round(y*h):round(hi[1]*h), round(x*w):round(hi[0]*w)]
+            coverage = patch.mean()
+            if coverage < .50:
+                continue
+            hits = supported[((supported >= lo) & (supported < hi)).all(axis=1)]
+            if len(hits) < 16:
+                continue
+            cells = ((hits-lo)/(hi-lo)*4).astype(int)
+            spread = len(np.unique(cells, axis=0))
+            if spread < 7:
+                continue
+            score = spread * coverage
+            if score > best_score:
+                best, best_score = np.r_[lo, hi].tolist(), score
+    return best
 
 
 def architectural_outline(image, labels, people, hint="", tower=None):
